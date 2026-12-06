@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/containerd/continuity/fs"
 	"github.com/moby/buildkit/cache"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/identity"
@@ -464,13 +465,21 @@ func (gs *gitSourceHandler) Snapshot(ctx context.Context, g session.Group) (out 
 
 	if doFetch {
 		// make sure no old lock files have leaked
-		os.RemoveAll(filepath.Join(gitDir, "shallow.lock"))
+		shallowLock, err := rootJoin(gitDir, "shallow.lock")
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to resolve shallow lock in git dir")
+		}
+		os.RemoveAll(shallowLock)
 
 		args := []string{"fetch"}
 		if !isCommitSHA(ref) { // TODO: find a branch from ls-remote?
 			args = append(args, "--depth=1", "--no-tags")
 		} else {
-			if _, err := os.Lstat(filepath.Join(gitDir, "shallow")); err == nil {
+			shallow, err := rootJoin(gitDir, "shallow")
+			if err != nil {
+				return nil, errors.Wrap(err, "failed to resolve shallow file in git dir")
+			}
+			if _, err := os.Lstat(shallow); err == nil {
 				args = append(args, "--unshallow")
 			}
 		}
@@ -516,7 +525,7 @@ func (gs *gitSourceHandler) Snapshot(ctx context.Context, g session.Group) (out 
 		}
 	}()
 
-	subdir := path.Clean(gs.src.Subdir)
+	subdir := path.Join("/", gs.src.Subdir)
 	if subdir == "/" {
 		subdir = "."
 	}
@@ -591,7 +600,18 @@ func (gs *gitSourceHandler) Snapshot(ctx context.Context, g session.Group) (out 
 			return nil, errors.Wrapf(err, "failed to checkout remote %s", urlutil.RedactCredentials(gs.src.Remote))
 		}
 		if subdir != "." {
-			d, err := os.Open(filepath.Join(cd, subdir))
+			subdir = filepath.FromSlash(subdir)
+			subdir = rootRelativePath(subdir)
+			if err := validateDirsOnly(cd, subdir); err != nil {
+				return nil, errors.Wrapf(err, "invalid subdir %v", subdir)
+			}
+
+			// resolve the subdir scoped to the checkout dir so it can't escape it
+			subdirPath, err := fs.RootPath(cd, subdir)
+			if err != nil {
+				return nil, errors.Wrapf(err, "failed to resolve subdir %v", subdir)
+			}
+			d, err := os.Open(subdirPath)
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed to open subdir %v", subdir)
 			}
@@ -605,7 +625,7 @@ func (gs *gitSourceHandler) Snapshot(ctx context.Context, g session.Group) (out 
 				return nil, err
 			}
 			for _, n := range names {
-				if err := os.Rename(filepath.Join(cd, subdir, n), filepath.Join(checkoutDir, n)); err != nil {
+				if err := os.Rename(filepath.Join(subdirPath, n), filepath.Join(checkoutDir, n)); err != nil {
 					return nil, err
 				}
 			}
@@ -783,4 +803,59 @@ func gitCLI(opts ...gitutil.Option) *gitutil.GitCLI {
 		}),
 	}, opts...)
 	return gitutil.NewGitCLI(opts...)
+}
+
+// validateDirsOnly checks that the given subpath in the repository
+// only contains directories without any symlinks or files.
+func validateDirsOnly(root string, subpath string) error {
+	rel := rootRelativePath(subpath)
+	if rel == "" || rel == "." {
+		return nil
+	}
+
+	fi, err := os.Stat(root)
+	if err != nil {
+		return errors.Wrapf(err, "failed to open root %q", root)
+	}
+	if !fi.IsDir() {
+		return errors.Errorf("root %q is not a directory", root)
+	}
+
+	// Walk the path one component at a time without following symlinks, so
+	// every component is checked to be a real directory inside root.
+	p := ""
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == ".." {
+			return errors.Errorf("git subpath %q escapes from parent", subpath)
+		}
+		p = filepath.Join(p, part)
+
+		fi, err := os.Lstat(filepath.Join(root, p))
+		if err != nil {
+			return errors.Wrapf(err, "failed to lstat %q", p)
+		}
+		if !fi.IsDir() {
+			return errors.Errorf("git subpath %q contains non-directory %q", subpath, p)
+		}
+	}
+	return nil
+}
+
+func rootRelativePath(path string) string {
+	return strings.TrimPrefix(filepath.Clean(path), string(filepath.Separator))
+}
+
+// rootJoin returns the path of name inside root. The parent components of name
+// are resolved scoped to root, so that symlinks can't be used to escape from
+// it, while the last component is not followed (like Lstat and RemoveAll).
+func rootJoin(root, name string) (string, error) {
+	dir, base := filepath.Split(rootRelativePath(name))
+	if base == ".." {
+		return "", errors.Errorf("path %q escapes from parent", name)
+	}
+	parent, err := fs.RootPath(root, dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, base), nil
 }

@@ -267,6 +267,36 @@ func TestPlatformFromImageWithMerge(t *testing.T) {
 	require.Nil(t, vtx.Platform)
 }
 
+func TestGitSubdirNormalized(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		ref      string
+		expected string
+	}{
+		{ref: "main", expected: "git://github.com/user/repo.git#main"},
+		{ref: "main:sub/dir/", expected: "git://github.com/user/repo.git#main:sub/dir"},
+		{ref: "main:../../escape", expected: "git://github.com/user/repo.git#main:escape"},
+		{ref: "main:dir/../../escape", expected: "git://github.com/user/repo.git#main:escape"},
+		{ref: "main:/absolute/path", expected: "git://github.com/user/repo.git#main:absolute/path"},
+		{ref: "main:../", expected: "git://github.com/user/repo.git#main"},
+		{ref: ":../../escape", expected: "git://github.com/user/repo.git#:escape"},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.ref, func(t *testing.T) {
+			def, err := Git("https://github.com/user/repo.git", tt.ref).Marshal(context.TODO())
+			require.NoError(t, err)
+
+			m, arr := parseDef(t, def.Def)
+			dgst, _ := last(t, arr)
+			src, ok := m[dgst].Op.(*pb.Op_Source)
+			require.True(t, ok)
+			require.Equal(t, tt.expected, src.Source.Identifier)
+		})
+	}
+}
+
 func getEnvHelper(t *testing.T, s State, k string) (string, bool) {
 	t.Helper()
 	v, ok, err := s.GetEnv(context.TODO(), k)
