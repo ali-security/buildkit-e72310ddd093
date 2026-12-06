@@ -329,7 +329,7 @@ ARG TARGETPLATFORM
 RUN --mount=target=/root/.cache,type=cache <<EOT
   set -ex
   xx-go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
-  xx-go install "github.com/wadey/gocovmerge@latest"
+  (cd "$(mktemp -d)" && go mod init gocovmerge-build && go get github.com/wadey/gocovmerge@b5bfa59ec0adc420475f97f89b58045c721d761c golang.org/x/tools@v0.22.0 && xx-go install github.com/wadey/gocovmerge)
   mkdir /out
   if ! xx-info is-cross; then
     /go/bin/gotestsum --version

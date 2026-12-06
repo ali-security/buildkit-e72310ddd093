@@ -5,18 +5,12 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.21"
@@ -25,6 +19,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +40,10 @@ jobs:
         uses: docker/setup-buildx-action@v3
       -
         name: Build
-        uses: docker/bake-action@v4
+        uses: docker/bake-action@v5
+        env:
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           provenance: false
           targets: binaries-for-test
@@ -68,6 +66,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -97,6 +96,9 @@ jobs:
           testFlags="${{ env.TESTFLAGS }}"
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=//worker=${{ matrix.worker }}$"
+          fi
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))$"
           fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
@@ -136,18 +138,8 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${TESTFLAGS}
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v4
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: false
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -163,12 +155,201 @@ jobs:
           path: ./bin/testreports
           retention-days: 1
       -
+        name: Test summary and skip report
+        if: always()
+        run: |
+          f="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+          # per-test results are above; list every skipped test grouped by its reason, then the totals
+          jq -rs '
+            (map(select(.Test == null and .Action == "fail")) | map("PACKAGE FAILED: \(.Package)") | .[]),
+            (map(select(.Test != null))
+            | group_by(.Package + " " + .Test)
+            | map({name: (.[0].Package + " " + .[0].Test),
+                   action: ([.[] | select(.Action == "pass" or .Action == "fail" or .Action == "skip") | .Action] | last),
+                   out: [.[] | select(.Action == "output") | .Output]}) as $t
+            | ($t | map(select(.action == "skip"))
+                  | map({name, reason: ([.out[] | select(test("^\\s+[^ ]+\\.go:[0-9]+: ")) | sub("^\\s+[^ ]+\\.go:[0-9]+: "; "") | sub("\\s+$"; "")] | join("; ") | if . == "" then "no reason printed" else . end)})
+                  | group_by(.reason)
+                  | map("SKIPPED (\(length)) reason: \(.[0].reason) -> \(map(.name) | join(", "))")
+                  | .[]),
+              "TEST SUMMARY: passed=\($t | map(select(.action == "pass")) | length) failed=\($t | map(select(.action == "fail")) | length) skipped=\($t | map(select(.action == "skip")) | length)")
+          ' "$f"
+        shell: bash
+      -
         name: Dump context
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-unix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - macos-latest
+        include:
+          - os: ubuntu-22.04
+            go: "1.21"
+          # go<1.24's linker emits no LC_UUID; current macOS dyld aborts such binaries
+          - os: macos-latest
+            go: "1.24"
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-${{ runner.os }}" >> $GITHUB_ENV
+          testFlags="${{ env.TESTFLAGS }}"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            testFlags="${testFlags} -run=^($(echo "${{ inputs.test-filter }}" | tr ' ' '|'))$"
+          fi
+          echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+        shell: bash
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ matrix.go }}"
+          cache: false
+      -
+        name: Build Go module zip
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tool="${{ runner.temp }}/modzip"
+          mkdir -p "$tool" "${{ runner.temp }}/modzip-out"
+          cat > "$tool/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$tool"
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.17.0
+          go run . github.com/moby/buildkit v0.14.1 "${{ github.workspace }}" "${{ runner.temp }}/modzip-out/v0.14.1.zip"
+          unzip -l "${{ runner.temp }}/modzip-out/v0.14.1.zip" | tail -1
+      -
+        name: Upload Go module zip
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: ${{ runner.temp }}/modzip-out/v0.14.1.zip
+          if-no-files-found: error
+          retention-days: 1
+      -
+        name: Install gotestsum
+        run: |
+          go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Select packages
+        run: |
+          if [ "${{ runner.os }}" != "macOS" ]; then
+            echo "TESTPKGS=./..." >> $GITHUB_ENV
+            exit 0
+          fi
+          # buildkitd has no darwin support (upstream builds/tests it on linux, windows, freebsd only):
+          # packages whose dependencies have no darwin sources cannot be compiled on macOS.
+          go list -mod=vendor -e -f '{{if or .Error .DepsErrors}}{{.ImportPath}}{{end}}' ./... > "${{ runner.temp }}/nodarwin.txt"
+          # these build on darwin but their tests import linux-only packages, or (netproviders) the
+          # package has no darwin getBridgeProvider implementation
+          cat >> "${{ runner.temp }}/nodarwin.txt" <<'EOF'
+          github.com/moby/buildkit/client/llb/llbtest
+          github.com/moby/buildkit/frontend/dockerfile
+          github.com/moby/buildkit/util/network/netproviders
+          EOF
+          pkgs=$(go list -mod=vendor -e ./... | grep -vxF -f "${{ runner.temp }}/nodarwin.txt" | tr '\n' ' ')
+          echo "TESTPKGS=${pkgs}" >> $GITHUB_ENV
+          echo "Packages not built on macOS (no darwin support in buildkitd): $(wc -l < "${{ runner.temp }}/nodarwin.txt")"
+          cat "${{ runner.temp }}/nodarwin.txt"
+        shell: bash
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          mkdir -p ./bin/testreports
+          sudo=""
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            # upstream runs this suite as root inside its test container
+            sudo="sudo -E env PATH=$PATH"
+          fi
+          $sudo gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="${TESTPKGS}" \
+            -- \
+              "-mod=vendor" \
+              "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
+              "-covermode" "atomic" ${TESTFLAGS}
+        shell: bash
+      -
+        name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ env.TEST_REPORT_NAME }}
+          path: ./bin/testreports
+          retention-days: 1
+      -
+        name: Test summary and skip report
+        if: always()
+        run: |
+          f="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+          # per-test results are above; list every skipped test grouped by its reason, then the totals
+          jq -rs '
+            (map(select(.Test == null and .Action == "fail")) | map("PACKAGE FAILED: \(.Package)") | .[]),
+            (map(select(.Test != null))
+            | group_by(.Package + " " + .Test)
+            | map({name: (.[0].Package + " " + .[0].Test),
+                   action: ([.[] | select(.Action == "pass" or .Action == "fail" or .Action == "skip") | .Action] | last),
+                   out: [.[] | select(.Action == "output") | .Output]}) as $t
+            | ($t | map(select(.action == "skip"))
+                  | map({name, reason: ([.out[] | select(test("^\\s+[^ ]+\\.go:[0-9]+: ")) | sub("^\\s+[^ ]+\\.go:[0-9]+: "; "") | sub("\\s+$"; "")] | join("; ") | if . == "" then "no reason printed" else . end)})
+                  | group_by(.reason)
+                  | map("SKIPPED (\(length)) reason: \(.[0].reason) -> \(map(.name) | join(", "))")
+                  | .[]),
+              "TEST SUMMARY: passed=\($t | map(select(.action == "pass")) | length) failed=\($t | map(select(.action == "fail")) | length) skipped=\($t | map(select(.action == "skip")) | length)")
+          ' "$f"
+        shell: bash
+
   test-freebsd-amd64:
-    runs-on: macos-13
+    # Disabled on the fork: the FreeBSD 13.2 Vagrant box can no longer provision (FreeBSD 13 is EOL and
+    # pkg.freebsd.org/FreeBSD:13:amd64 is gone, so `pkg install rsync/git/runj` fails), and on the fork's
+    # only x64 macOS runner the nested VirtualBox VM takes 7-20 min to boot and the smoke build then hangs
+    # past the job timeout. This job is a buildctl smoke build on a FreeBSD VM, not the Go test suite.
+    if: false
+    runs-on: macos-15-intel
+    timeout-minutes: 50
     needs:
       - build
     env:
